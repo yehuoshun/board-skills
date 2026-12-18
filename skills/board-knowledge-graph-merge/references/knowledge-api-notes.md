@@ -1,0 +1,97 @@
+# Board 知识图谱接口与合并脚本备注
+
+> 面向维护 `board_graph_merge.py` 的 agent。所有字段名来自 `board knowledge --json` 与 `board apply-knowledge` 的实测响应。
+
+## 读：`board knowledge`
+
+```bash
+board knowledge -b <boardId> --layer all --page N --page-size 500 --json
+```
+
+- `--layer` 取 `all | fact | concept | relation | rule`；`--page` 从 1 开始；`--page-size` 最大 500。
+- 响应 `data` 字段：`boardId`、`generatedAt`、`items`、`markdown`、`page`、`pageSize`、`totalPages`、`stats`。
+- `items[]` 条目字段：`knowledgeId`、`layer`、`name`、`description`、`metadata`、`confidence`、`sources`、`status`、`version`。
+- 导出只保留 `status == "active"`（缺省按 active 处理）。
+- `sources[]` 常见字段：`sourceType`、`sourceId`、`excerpt`、`resourceId`、`boardItemId`、`contextId`。
+
+### 各层 metadata
+
+| layer | metadata |
+|---|---|
+| fact | `epistemicStatus`（多为 `claimed`）、`subject`、`predicate`、`object`、`scope`、`rationale`、`conditions`、`comparisonSummary`、`relationToPrevious` |
+| concept | `aliases`（数组）、`category`、`factIds`（目标看板 fact 的 knowledgeId 数组） |
+| relation | `relationType`（如 `part-of`、`causal`、`related` 等）、`sourceConceptId`、`targetConceptId`、`factIds` |
+| rule | `conceptIds`、`pattern`、`patternType`、`supportFactIds` |
+
+## 写：`board apply-knowledge`
+
+```bash
+board apply-knowledge -b <boardId> --from-file payload.json --validate-only --json  # 预检
+board apply-knowledge -b <boardId> --from-file payload.json --json                 # 写入
+```
+
+请求体：
+
+```json
+{"items": [{"operation": "upsert", "layer": "fact", "name": "...", "description": "...",
+            "metadata": {...}, "confidence": 0.8, "sources": [{"sourceType": "craft", "sourceId": "123", "excerpt": "..."}]}]}
+```
+
+各层最小结构：
+
+```json
+{"operation": "upsert", "layer": "concept", "name": "...", "description": "...",
+ "metadata": {"aliases": [], "category": "...", "factIds": [101, 102]}, "confidence": 0.8, "sources": []}
+{"operation": "upsert", "layer": "relation", "name": "...", "description": "...",
+ "metadata": {"sourceConceptId": 201, "targetConceptId": 202, "relationType": "related", "factIds": [101]},
+ "confidence": 0.8, "sources": []}
+{"operation": "upsert", "layer": "rule", "name": "...", "description": "...",
+ "metadata": {"conceptIds": [201], "pattern": "...", "patternType": "causal", "supportFactIds": [101]},
+ "confidence": 0.8, "sources": []}
+```
+
+校验 / 写入响应差异（实测）：
+
+- `--validate-only`：`data.valid`（true/false）+ `data.items[]`；`data.valid == false` 时要看错误明细。
+- 正式写入：**没有 `data.valid`**，`data` 里有 `appliedAt`、`archived`、`created`、`updated`、`invalidated`、`items[]`、`boardId` 等；`items[i]` 含 `inputIndex`、`knowledgeId`、`action`（`created` / `updated` / `archived`）、`layer`、`name`、`status`、`version`。
+- 单批最多 100 条；服务端会自动生成 derivations（如 `abstracts_to`、`supports` 等，总数字段 `derivations.total`）。
+- upsert 以 layer + name 幂等：同名再次提交返回 `updated` 并递增 `version`，不会产生第二条。
+- 新建时响应 `items` 的顺序按输入顺序给出 `inputIndex`，用 `inputIndex` 回填源 ID → 目标 ID 映射。
+
+## 脚本状态文件 `state.json`
+
+```
+source_board / target_board
+fact_map / fact_reused          源 fact id(str) → 目标 fact id；reused 标记同名复用（未新建）
+concept_map / concept_reused    源 concept id → 目标 concept id
+concept_links                   源 concept id → {"how": own|relation|rule|text|dst-text|similarity, "factIds": [目标 fact id]}
+relation_map / relation_reused
+rule_map / rule_reused
+cross                           跨图关联 key("<源概念id>-><目标概念id>") → 新建 relation id
+cross_reused                    命中已有关系时同上映射
+skipped                         [{"layer","sourceId","name","reason"}] 端点映射失败等
+summary / apply_report.json
+```
+
+## 链接算法（实现细节）
+
+- token：小写英文/数字词（长度 ≥2）+ 连续中文串的 bigram（单字成串则保留单字）。
+- 覆盖度：`|概念 tokens ∩ 事实 tokens| / |概念 tokens|`。
+- 同资源加分：概念 `sources[].sourceId` 与事实 `sources[].sourceId` 有交集时 +0.1。
+- 文本匹配阈值 0.5，最多 3 条；相似度兜底阈值 0.55 取前 3，否则取 top1；所有链接最终去重、最多保留 20 条。
+- 链接事实候选：来源事实（经 fact_map 映射后的目标 ID）+ 目标既有事实（target_before），按目标 fact ID 去重。
+- 跨图主题关联：基础名 = 去掉全角/半角括号及其中内容；基础名相同直接命中；否则当 `min(len) >= 4` 且长度比 ≥0.5 且互为包含时命中；同一目标概念被 >3 个来源概念按包含命中视为伞概念，丢弃其包含匹配；`concept_map[src] == 目标概念 ID` 的自环跳过。
+
+## 校验 `verify` 的判定
+
+- 每条来源 fact / concept / relation / rule 都能在 state 映射到目标 ID 且目标条目存在。
+- 目标 concept：`factIds` 非空、所有 ID 存在于目标 fact 层、包含 state 里的链接计划。
+- 目标 relation：`sourceConceptId` / `targetConceptId` 存在于目标 concept 层，`factIds` 存在于目标 fact 层。
+- 目标 rule：`conceptIds` 存在于目标 concept 层，`supportFactIds` 存在于目标 fact 层。
+- 跨图关联：对应 relation 存在，两端概念与 factIds 都存在于目标看板。
+- 数量：`目标 before + 本次新建` 与重新导出的 `target_after` 四层数量逐层相等（新建数 = map 总数 - reused 数；relation 另加 cross 新建数）。
+
+## 分工与职责
+
+- 脚本负责映射、分批写入、去重、联结构造与校验；**是否触发云端重新合成**（如 `synthesize-knowledge`）由用户决定，脚本不自动触发。
+- heuristic 链接（text / dst-text / similarity）只解释已存在事实，交付时应向用户展示其分布或明细。
