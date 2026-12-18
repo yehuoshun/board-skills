@@ -47,6 +47,7 @@ class BoardError(RuntimeError):
 class BoardCli:
     def __init__(self, cmd: str):
         self.cmd = cmd
+        self.dry_seq = 0
 
     def run(self, args: list[str], timeout: int = 900):
         try:
@@ -214,11 +215,15 @@ def apply_items(cli: BoardCli, board_id: str, items: list[dict], workdir: str, t
     save_json(path, {"items": items})
     if dry_run:
         log(f"[dry-run] {tag}: {len(items)} 条（不写入）")
-        return [
-            {"inputIndex": i, "knowledgeId": -(i + 1), "action": "dry-run",
-             "layer": items[i]["layer"], "name": items[i]["name"]}
-            for i in range(len(items))
-        ]
+        # dry-run 的占位负 ID 必须在整次合并内唯一；若按批次从 -1 重新编号，
+        # 不同批次的新事实会映射到同一个负 ID，后续按 ID 去重候选时会被误当重复，
+        # 导致概念链接计划只看到首批新事实、预览分布与真实写入不一致。
+        out = []
+        for i in range(len(items)):
+            cli.dry_seq += 1
+            out.append({"inputIndex": i, "knowledgeId": -cli.dry_seq, "action": "dry-run",
+                        "layer": items[i]["layer"], "name": items[i]["name"]})
+        return out
     if validate_first:
         d = cli.json(["apply-knowledge", "-b", board_id, "--from-file", path, "--validate-only", "--json"])
         data = d.get("data") or {}
