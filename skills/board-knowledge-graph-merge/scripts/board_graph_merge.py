@@ -466,27 +466,26 @@ def run_merge(args) -> int:
             tmd = tc.get("metadata") or {}
             merged_aliases = uniq(list(tmd.get("aliases") or []) + list(md.get("aliases") or []))
             merged_facts = uniq(list(tmd.get("factIds") or []) + links)
+            cat = tmd.get("category") or md.get("category")
+            item_md = {"aliases": merged_aliases, "factIds": merged_facts}
+            if cat:
+                item_md["category"] = cat
             item = {
                 "operation": "upsert", "layer": "concept", "name": tc["name"],
                 "description": tc.get("description") or c.get("description") or "",
-                "metadata": {
-                    "aliases": merged_aliases,
-                    "category": tmd.get("category") or md.get("category"),
-                    "factIds": merged_facts,
-                },
+                "metadata": item_md,
                 "confidence": tc.get("confidence", c.get("confidence", 0.7)),
                 "sources": [],
             }
             dup_concepts.append((sid, item, tid))
         else:
+            item_md = {"aliases": list(md.get("aliases") or []), "factIds": links}
+            if md.get("category"):
+                item_md["category"] = md["category"]
             item = {
                 "operation": "upsert", "layer": "concept", "name": c["name"],
                 "description": c.get("description") or "",
-                "metadata": {
-                    "aliases": list(md.get("aliases") or []),
-                    "category": md.get("category"),
-                    "factIds": links,
-                },
+                "metadata": item_md,
                 "confidence": c.get("confidence", 0.7),
                 "sources": [],
             }
