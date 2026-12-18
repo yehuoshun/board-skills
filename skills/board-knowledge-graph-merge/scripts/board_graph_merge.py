@@ -82,34 +82,61 @@ def save_json(path: str, obj) -> None:
     os.replace(tmp, path)
 
 
+EXPORT_RETRY = 3
+
+
 def export_board(cli: BoardCli, board_id: str) -> dict:
-    """分页导出知识图谱，只保留 active 条目。"""
-    first = cli.json([
-        "knowledge", "-b", board_id, "--layer", "all",
-        "--page", "1", "--page-size", str(PAGE_SIZE), "--json",
-    ])["data"]
-    items: list[dict] = []
+    """分页导出知识图谱，只保留 active 条目。
 
-    def take(data: dict) -> None:
-        for it in data.get("items") or []:
-            if it.get("status") not in (None, "active"):
-                continue
-            items.append(it)
-
-    take(first)
-    total_pages = int(first.get("totalPages") or 1)
-    for page in range(2, total_pages + 1):
-        data = cli.json([
+    看板若在分页期间被后台重写（如写入触发知识合成），页序可能漂移，表现为同一
+    knowledgeId 跨页重复、另一些条目被跳过；此时按 id 去重并核对服务端 stats.total，
+    不一致就整轮重试，避免 verify 误报或 target_before 失真。
+    """
+    last = None
+    for attempt in range(1, EXPORT_RETRY + 1):
+        first = cli.json([
             "knowledge", "-b", board_id, "--layer", "all",
-            "--page", str(page), "--page-size", str(PAGE_SIZE), "--json",
+            "--page", "1", "--page-size", str(PAGE_SIZE), "--json",
         ])["data"]
-        take(data)
-    return {
-        "boardId": first.get("boardId", board_id),
-        "generatedAt": first.get("generatedAt"),
-        "stats": first.get("stats"),
-        "items": items,
-    }
+        items: list[dict] = []
+        seen: set = set()
+        dup = False
+
+        def take(data: dict) -> None:
+            nonlocal dup
+            for it in data.get("items") or []:
+                if it.get("status") not in (None, "active"):
+                    continue
+                kid = it.get("knowledgeId")
+                if kid in seen:
+                    dup = True
+                    continue
+                seen.add(kid)
+                items.append(it)
+
+        take(first)
+        total_pages = int(first.get("totalPages") or 1)
+        for page in range(2, total_pages + 1):
+            data = cli.json([
+                "knowledge", "-b", board_id, "--layer", "all",
+                "--page", str(page), "--page-size", str(PAGE_SIZE), "--json",
+            ])["data"]
+            take(data)
+        stats = first.get("stats") or {}
+        total = stats.get("total")
+        if not dup and (total is None or len(items) == int(total)):
+            return {
+                "boardId": first.get("boardId", board_id),
+                "generatedAt": first.get("generatedAt"),
+                "stats": first.get("stats"),
+                "items": items,
+            }
+        last = (f"分页导出不一致：去重后 {len(items)} 条，stats.total={total}，"
+                f"存在跨页重复={dup}")
+        log(f"export 第 {attempt} 次不一致：{last}；{('重试' if attempt < EXPORT_RETRY else '放弃')}")
+        if attempt < EXPORT_RETRY:
+            time.sleep(1)
+    raise BoardError(f"导出看板 {board_id} 失败：{last}")
 
 
 def group(items: list[dict]) -> dict[str, list[dict]]:
