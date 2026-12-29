@@ -185,9 +185,21 @@ def resource_ids(item: dict) -> set[str]:
     out = set()
     for s in item.get("sources") or []:
         sid = s.get("sourceId")
+        if sid is None:
+            sid = s.get("resourceId")
         if sid is not None:
             out.add(str(sid))
     return out
+
+
+def fetch_board_resources(cli: BoardCli, board_id: str) -> dict[str, dict]:
+    """读取看板资源目录（board ls），用于按来源 snippet 所在目录/文档名补链接。"""
+    d = cli.json(["ls", "-b", board_id, "--json"])
+    resources = d.get("resources") if isinstance(d, dict) else None
+    if resources is None and isinstance(d, dict) and isinstance(d.get("data"), dict):
+        resources = d["data"].get("resources")
+    return {str(r["id"]): r for r in (resources or [])
+            if isinstance(r, dict) and r.get("id") is not None}
 
 
 def fact_text(item: dict) -> str:
@@ -324,7 +336,7 @@ def run_merge(args) -> int:
     state.setdefault("target_board", args.target_board)
     for key in ("fact_map", "fact_reused", "concept_map", "concept_reused",
                 "relation_map", "relation_reused", "rule_map", "rule_reused",
-                "concept_links", "cross", "cross_reused", "skipped"):
+                "concept_links", "rule_links", "cross", "cross_reused", "skipped"):
         state.setdefault(key, {} if key != "skipped" else [])
 
     def persist():
@@ -368,7 +380,26 @@ def run_merge(args) -> int:
         persist()
         log(f"facts batch {bi}: {len(items)} -> mapped={len(state['fact_map'])}")
 
-    # 3) 概念链接计划：own -> relation -> rule -> 文本匹配(源事实) -> 文本匹配(目标既有事实) -> 相似度兜底
+    # 2a) 来源资源索引：同一 snippet / 文档来源下的来源事实与概念
+    src_facts_by_res: dict[str, list] = {}
+    for f in S["fact"]:
+        tid = state["fact_map"].get(str(f["knowledgeId"]))
+        if tid is None:
+            continue
+        for rid in resource_ids(f):
+            src_facts_by_res.setdefault(rid, [])
+            if tid not in src_facts_by_res[rid]:
+                src_facts_by_res[rid].append(tid)
+    src_concepts_by_res: dict[str, list] = {}
+    src_concept_by_id = {str(c["knowledgeId"]): c for c in S["concept"]}
+    for c in S["concept"]:
+        sid = str(c["knowledgeId"])
+        for rid in resource_ids(c):
+            src_concepts_by_res.setdefault(rid, [])
+            if sid not in src_concepts_by_res[rid]:
+                src_concepts_by_res[rid].append(sid)
+
+    # 3) 概念链接计划：own -> relation -> rule -> 来源资源 -> 文本匹配(源事实) -> 文本匹配(目标既有事实) -> 相似度兜底
     src_fact_cands, dst_fact_cands = [], []
     seen_tid = set()
 
@@ -453,6 +484,13 @@ def run_merge(args) -> int:
             ru = derive_from_rules(sid)
             if ru:
                 links, how = ru, "rule"
+        if not links:
+            res_links = []
+            for rid in sorted(cres):
+                res_links.extend(src_facts_by_res.get(rid, []))
+            res_links = uniq(res_links)
+            if res_links:
+                links, how = res_links, "resource"
         if not links:
             scored = score_candidates(ctoks, cres, src_fact_cands, TEXT_LINK_THRESHOLD)
             if scored:
@@ -553,11 +591,19 @@ def run_merge(args) -> int:
             continue
         fids = mapped_of(md.get("factIds"))
         if not fids:
-            fids = list(concept_links.get(str(md.get("sourceConceptId")), {}).get("factIds", []))
+            s_links = list(concept_links.get(str(md.get("sourceConceptId")), {}).get("factIds", []))
+            t_links = list(concept_links.get(str(md.get("targetConceptId")), {}).get("factIds", []))
+            shared = [x for x in s_links if x in set(t_links)]
+            if shared:
+                fids = shared
         if not fids:
-            fids = list(concept_links.get(str(md.get("targetConceptId")), {}).get("factIds", []))
+            res_links = []
+            for rid in sorted(resource_ids(r)):
+                res_links.extend(src_facts_by_res.get(rid, []))
+            fids = uniq(res_links)
         if not fids:
-            fids = list(next(iter(concept_links.values()), {}).get("factIds", []))
+            fids = uniq(s_links + t_links)
+        fids = uniq(fids)[:20]
         key = rel_key(r["name"], sm, tm, md.get("relationType"))
         if key in rel_dedupe:
             state["relation_map"][sid] = rel_dedupe[key]
@@ -664,22 +710,112 @@ def run_merge(args) -> int:
             log(f"cross-links batch {bi}: {len(chunk)}")
 
     # 7) rules：映射 conceptIds / supportFactIds
+    #    原生 metadata 优先；缺失时按来源资源（同一 snippet / 文档）补，
+    #    规律的概念再退到来源文档所在目录名与概念来源文档标题相同的文档级概念。
+    resource_meta: dict | None = None
+
+    def get_resource_meta() -> dict:
+        nonlocal resource_meta
+        if resource_meta is None:
+            board_id = src.get("boardId")
+            if not board_id:
+                resource_meta = {}
+            else:
+                try:
+                    resource_meta = fetch_board_resources(cli, board_id)
+                except BoardError as exc:
+                    log(f"读取来源看板资源目录失败，跳过目录级规律链接: {exc}")
+                    resource_meta = {}
+        return resource_meta
+
+    def rule_resource_facts(r) -> list:
+        out = []
+        for rid in sorted(resource_ids(r)):
+            out.extend(src_facts_by_res.get(rid, []))
+        return uniq(out)
+
+    def same_resource_concepts(r) -> list:
+        out = []
+        for rid in sorted(resource_ids(r)):
+            out.extend(src_concepts_by_res.get(rid, []))
+        return uniq(out)
+
+    def doc_folder_concepts(r) -> list:
+        """规律来源资源所在目录（父目录）里，与目录同名的文档资源挂的概念。"""
+        meta = get_resource_meta()
+        if not meta:
+            return []
+        rule_res = [meta[rid] for rid in resource_ids(r) if rid in meta]
+        if not rule_res:
+            return []
+        parent_ids = {str(x.get("parentId")) for x in rule_res if x.get("parentId") is not None}
+        folder_names = set()
+        for x in rule_res:
+            parts = [p for p in (x.get("path") or "").split("/") if p]
+            folder_names.update(parts[:-1])
+        if not folder_names:
+            return []
+        hits = []
+        for sid, c in src_concept_by_id.items():
+            if sid not in state["concept_map"]:
+                continue
+            for rid in resource_ids(c):
+                rm = meta.get(rid)
+                if not rm:
+                    continue
+                title = rm.get("title") or ""
+                if not title:
+                    parts = [p for p in (rm.get("path") or "").split("/") if p]
+                    title = parts[-1] if parts else ""
+                if title and title in folder_names and str(rm.get("parentId")) in parent_ids:
+                    hits.append(sid)
+                    break
+        return uniq(hits)
+
+    def mapped_concepts(sids) -> list:
+        return uniq([state["concept_map"].get(str(x)) for x in sids
+                     if state["concept_map"].get(str(x)) is not None])
+
     rule_todo: list[tuple[str, dict]] = []
     for r in S["rule"]:
         sid = str(r["knowledgeId"])
         if sid in state["rule_map"]:
             continue
         md = r.get("metadata") or {}
-        cids = uniq([state["concept_map"].get(str(x)) for x in (md.get("conceptIds") or [])
-                     if state["concept_map"].get(str(x)) is not None])
+        src_cids = [str(x) for x in (md.get("conceptIds") or [])]
+        chosen_src_cids = [x for x in src_cids if state["concept_map"].get(x) is not None]
+        cids = mapped_concepts(chosen_src_cids)
+        concept_how = "native" if cids else None
+        if not cids:
+            chosen_src_cids = same_resource_concepts(r)
+            cids = mapped_concepts(chosen_src_cids)
+            if cids:
+                concept_how = "resource"
+        if not cids:
+            chosen_src_cids = doc_folder_concepts(r)
+            cids = mapped_concepts(chosen_src_cids)
+            if cids:
+                concept_how = "folder"
         fids = mapped_of(md.get("supportFactIds"))
+        fact_how = "native" if fids else None
         if not fids:
-            for x in md.get("conceptIds") or []:
-                fids = list(concept_links.get(str(x), {}).get("factIds", []))
-                if fids:
-                    break
-        if not fids and state["fact_map"]:
-            fids = [next(iter(state["fact_map"].values()))]
+            fids = rule_resource_facts(r)
+            if fids:
+                fact_how = "resource"
+        if not fids:
+            cand = []
+            for x in chosen_src_cids:
+                cand.extend(concept_links.get(str(x), {}).get("factIds", []))
+            fids = uniq(cand)
+            if fids:
+                fact_how = "concept"
+        fids = uniq(fids)[:20]
+        state["rule_links"][sid] = {"how": concept_how, "conceptIds": cids,
+                                    "supportFactIds": fids, "factHow": fact_how}
+        if not cids:
+            log(f"规律「{r['name']}」({sid}) 没有可确定的概念链接：源 metadata.conceptIds 为空，同资源/目录也没有概念")
+        if not fids:
+            log(f"规律「{r['name']}」({sid}) 没有可确定的事实链接：源 metadata.supportFactIds 为空，同资源事实与概念链接也为空")
         key = rule_key(r["name"], cids, md.get("pattern"))
         if key in rule_dedupe:
             state["rule_map"][sid] = rule_dedupe[key]
@@ -714,6 +850,8 @@ def run_merge(args) -> int:
         return len(m) - len(reused)
 
     how_counts = dict(collections.Counter(v["how"] for v in state["concept_links"].values()))
+    rule_how_counts = dict(collections.Counter(v.get("how") for v in state.get("rule_links", {}).values()))
+    rule_fact_how_counts = dict(collections.Counter(v.get("factHow") for v in state.get("rule_links", {}).values()))
     summary = {
         "dryRun": dry_run,
         "sourceBoard": src.get("boardId"),
@@ -733,6 +871,8 @@ def run_merge(args) -> int:
         "crossLinks": len(state["cross"]),
         "skipped": state["skipped"],
         "conceptLinkHow": how_counts,
+        "ruleLinkHow": rule_how_counts,
+        "ruleFactHow": rule_fact_how_counts,
     }
     state["summary"] = summary
     persist()
@@ -828,7 +968,10 @@ def run_verify(args) -> int:
         md = tr.get("metadata") or {}
         check_ref("relation", md.get("sourceConceptId"), "concept", f"「{r['name']}」({rid}) 源端")
         check_ref("relation", md.get("targetConceptId"), "concept", f"「{r['name']}」({rid}) 目标端")
-        for fid in md.get("factIds") or []:
+        rfids = md.get("factIds") or []
+        if not rfids:
+            errors.append(f"关系「{r['name']}」({rid}) 缺少 factIds")
+        for fid in rfids:
             check_ref("relation", fid, "fact", f"「{r['name']}」({rid})")
 
     # rules
@@ -843,10 +986,26 @@ def run_verify(args) -> int:
             errors.append(f"规律「{r['name']}」映射到不存在的 {rid}")
             continue
         md = tr.get("metadata") or {}
-        for cid in md.get("conceptIds") or []:
+        cids = md.get("conceptIds") or []
+        if not cids:
+            errors.append(f"规律「{r['name']}」({rid}) 缺少 conceptIds")
+        for cid in cids:
             check_ref("rule", cid, "concept", f"「{r['name']}」({rid})")
-        for fid in md.get("supportFactIds") or []:
+        fids = md.get("supportFactIds") or []
+        if not fids:
+            errors.append(f"规律「{r['name']}」({rid}) 缺少 supportFactIds")
+        for fid in fids:
             check_ref("rule", fid, "fact", f"「{r['name']}」({rid})")
+        planned = state.get("rule_links", {}).get(sid)
+        if planned is None:
+            errors.append(f"规律「{r['name']}」({sid}) 没有链接计划记录")
+        elif sid not in state.get("rule_reused", {}):
+            for cid in planned.get("conceptIds") or []:
+                if cid not in cids:
+                    errors.append(f"规律「{r['name']}」({rid}) 缺少计划链接概念 {cid}")
+            for fid in planned.get("supportFactIds") or []:
+                if fid not in fids:
+                    errors.append(f"规律「{r['name']}」({rid}) 缺少计划链接事实 {fid}")
 
     # cross links
     for key, rid in list(state["cross"].items()) + list(state["cross_reused"].items()):
@@ -857,7 +1016,10 @@ def run_verify(args) -> int:
         md = tr.get("metadata") or {}
         check_ref("cross", md.get("sourceConceptId"), "concept", f"{key} 源端")
         check_ref("cross", md.get("targetConceptId"), "concept", f"{key} 目标端")
-        for fid in md.get("factIds") or []:
+        cfids = md.get("factIds") or []
+        if not cfids:
+            errors.append(f"跨图关联 {key} 缺少 factIds")
+        for fid in cfids:
             check_ref("cross", fid, "fact", key)
 
     # counts
@@ -877,6 +1039,8 @@ def run_verify(args) -> int:
         "afterCounts": actual,
         "expectedCounts": expected,
         "conceptLinkHow": dict(collections.Counter(v.get("how") for v in state["concept_links"].values())),
+        "ruleLinkHow": dict(collections.Counter(v.get("how") for v in state.get("rule_links", {}).values())),
+        "ruleFactHow": dict(collections.Counter(v.get("factHow") for v in state.get("rule_links", {}).values())),
         "skipped": state.get("skipped"),
         "errors": errors,
     }
