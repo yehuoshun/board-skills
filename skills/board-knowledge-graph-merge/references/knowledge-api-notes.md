@@ -58,6 +58,8 @@ board apply-knowledge -b <boardId> --from-file payload.json --json              
 - upsert 以 layer + name 幂等：同名再次提交返回 `updated` 并递增 `version`，不会产生第二条。
 - 新建时响应 `items` 的顺序按输入顺序给出 `inputIndex`，用 `inputIndex` 回填源 ID → 目标 ID 映射。
 
+`state.json` 绑定 `source_board` / `target_board`，`target_before.json` 带 `boardId`；续跑时与本次参数不一致直接报错退出，不能跨看板复用 workdir。
+
 ## 脚本状态文件 `state.json`
 
 ```

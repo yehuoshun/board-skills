@@ -327,11 +327,23 @@ def run_merge(args) -> int:
         if not dry_run:
             save_json(target_before_path, target_before)
 
+    if target_before.get("boardId") not in (None, args.target_board):
+        raise SystemExit(
+            f"workdir 里的 target_before.json 属于看板 {target_before.get('boardId')}，"
+            f"与 --target-board {args.target_board} 不一致；请换一个干净的 workdir")
+
     state_path = os.path.join(workdir, "state.json")
     if os.path.exists(state_path):
         state = load_json(state_path)
     else:
         state = {}
+    if state:
+        prev_src, prev_tgt = state.get("source_board"), state.get("target_board")
+        if (prev_src not in (None, src.get("boardId"))
+                or prev_tgt not in (None, args.target_board)):
+            raise SystemExit(
+                f"workdir 里的 state.json 属于 {prev_src} → {prev_tgt}，"
+                f"与本次 {src.get('boardId')} → {args.target_board} 不一致；请换一个干净的 workdir")
     state.setdefault("source_board", src.get("boardId"))
     state.setdefault("target_board", args.target_board)
     for key in ("fact_map", "fact_reused", "concept_map", "concept_reused",

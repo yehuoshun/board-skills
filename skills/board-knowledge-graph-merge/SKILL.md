@@ -97,6 +97,6 @@ python "$SCRIPT" verify --target-board <target-board-id> --workdir "$WORK/merge"
 - **概念缺 factIds**：服务端会拒收；先走链接计划再写入，别把空数组送上去。
 - **规律 / 关系 / 跨图关联缺链接**：来源 metadata 为空时不要挂全局第一条事实充数；按同资源 / 目录 / 端点概念链接补齐，verify 会校验非空与计划一致性。目录级补链接需要 `board ls` 可读来源看板，失败只跳过目录兜底并打日志（此时缺链接会在 verify 报出来）。
 - **来源资源引用**：concept / relation / rule 的 `sources` 统一置空；fact 的 sources 裁剪为 `sourceType/sourceId/excerpt` 后保留。
-- **续跑**：同一 workdir 重跑会从 `state.json` 跳过已完成条目；不要手工改 state 里的 ID 映射。
+- **续跑**：同一 workdir 重跑会从 `state.json` 跳过已完成条目；不要手工改 state 里的 ID 映射。workdir 绑定看板：`state.json` 的 `source_board` / `target_board` 或 `target_before.json` 的 `boardId` 与本次参数不一致时会直接报错退出，必须换一个干净 workdir（别拿测试或别的看板的 workdir 复用）。
 - **dry-run 合成 ID**：预览时新建条目使用负 ID 占位，只用于统计，不会写入；真实 ID 以 apply 响应为准。
 - **不要直接复制看板 ID**：脚本和文档里的 `<source-board-id>` / `<target-board-id>` 是占位符。
