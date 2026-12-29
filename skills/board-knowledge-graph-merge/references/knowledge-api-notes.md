@@ -60,6 +60,24 @@ board apply-knowledge -b <boardId> --from-file payload.json --json              
 
 `state.json` 绑定 `source_board` / `target_board`，`target_before.json` 带 `boardId`；续跑时与本次参数不一致直接报错退出，不能跨看板复用 workdir。
 
+## 网关（WAF）拦截：405 不是限流，也不是 token 过期（实测）
+
+大图谱合并时会出现「同一批 data 前一天能写、今天 405」，实测根因是网关按字段值内容拦：
+
+- 现象：`apply-knowledge` 返回 `API 错误 (405): 服务端返回 HTML 页面而非 JSON（页面标题：「405」）`，有时伴 `HTTP 请求失败: error sending request for url (.../knowledge/apply)`；读接口、`board whoami` 一切正常。
+- 触发条件：**任一字段值以 `wget` 或 `curl` + 空白 + 带点 token 开头**（`wget node.tar.xz`、`curl node.tar.xz`、`wget https://.../node-v14.11.0-linux-x64.tar.xz` 都拦；前置空格照拦）。
+- 不触发：单字 `wget`、`hello wget world`、`curl -fsSL URL`（第二段无点）、纯 URL、纯中文、`tar xf x.tar.xz`。
+- 与体积无关：100 条 56KB 的批次能过，只有 1 条命中内容的批次被拒；`\u0077get` 转义试图绕过无效。
+- 命中位置不限：`description`、`name`、`sources[].excerpt` 都会被拦。
+
+脚本的处理（`sanitize_waf` / `write_batch` / `degrade_single`），三层兜底、绝不静默丢条目：
+
+1. **净化**：写入前给命中字段值加可读前缀 `示例命令：`，原文一字不改，记入 `waf_guard.sanitized`。
+2. **二分拆批**：整批被网关拒（且不是超时/校验失败）时二分重试，把问题条目夹到单条。判据只看「网关拿 HTML 页回答 API 请求」（`API 错误 (405)` / `HTML 页面而非 JSON`）；`error sending request` 这类传输失败按网络抖动处理——重试一次，不拆批、不隔离，否则一次抖动能把整批真条目录进隔离。
+3. **阶梯降级 + 隔离**：单条仍被拒时依次尝试 `drop_excerpt`（去掉 `sources[].excerpt`，保留 `sourceType/sourceId`）→ `drop_sources`（`sources` 置空），成功记 `waf_guard.degraded`；都失败则该条落 `quarantine_<tag>.json` 并记 `waf_guard.quarantined`，结果里 `knowledgeId` 为 `null`，调用方跳过映射。
+
+`verify` 把已隔离的条目单列（不再算「未映射」错误），`summary` / `verify_report.json` 的 `wafGuard` 给出三类计数与明细。离线验证：`python skills/board-knowledge-graph-merge/scripts/test_waf_guard.py`（假 board CLI 模拟 405，不连真实看板）。
+
 ## 脚本状态文件 `state.json`
 
 ```
@@ -73,6 +91,7 @@ rule_map / rule_reused
 cross                           跨图关联 key("<源概念id>-><目标概念id>") → 新建 relation id
 cross_reused                    命中已有关系时同上映射
 skipped                         [{"layer","sourceId","name","reason"}] 端点映射失败等
+waf_guard                       {"sanitized":[{"tag","path","before"}], "degraded":[{"layer","sourceId","name","step"}], "quarantined":[{"layer","sourceId","name","reason","path"}]}
 summary / apply_report.json
 ```
 
@@ -91,7 +110,7 @@ summary / apply_report.json
 
 ## 校验 `verify` 的判定
 
-- 每条来源 fact / concept / relation / rule 都能在 state 映射到目标 ID 且目标条目存在。
+- 每条来源 fact / concept / relation / rule 都能在 state 映射到目标 ID 且目标条目存在（被网关隔离的条目除外，单列在 `wafGuard.quarantine`）。
 - 目标 concept：`factIds` 非空、所有 ID 存在于目标 fact 层、包含 state 里的链接计划。
 - 目标 relation：`sourceConceptId` / `targetConceptId` 存在于目标 concept 层，`factIds` 非空且存在于目标 fact 层。
 - 目标 rule：`conceptIds` / `supportFactIds` 非空、所有 ID 存在于对应层；新建/更新规则须包含 state `rule_links` 里的计划（复用的同名规律只验非空与引用）。

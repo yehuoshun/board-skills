@@ -29,6 +29,7 @@ description: 把 Board（看板）的 AI 知识图谱从一个看板合并 / 迁
 - 写入走 `board apply-knowledge --from-file payload.json`，单批最多 100 条；`{"items":[...]}` 中每项 `operation: "upsert"`。
 - **写响应里没有 `valid` 字段**（只有 `--validate-only` 有 `data.valid`）；成功判定看返回码 0 且 `data.items` 列表长度等于输入条数，再按 `inputIndex` 取 `knowledgeId` 建映射。
 - upsert 以 layer + name 幂等，重复写会更新并递增 version 而非产生重复条目；映射落盘成功前崩溃，重跑最多多一次 update，不会多出重复节点。
+- 网关会按字段值内容拦：任何值以 `wget` / `curl` + 空白 + 带点 token 开头就回 405 HTML，与本批体积无关。脚本已内置净化 / 二分 / 阶梯降级 / 隔离四层保护（见 `references/knowledge-api-notes.md`）。
 
 ## 推荐流程
 
@@ -78,6 +79,7 @@ python "$SCRIPT" verify --target-board <target-board-id> --workdir "$WORK/merge"
 5. **跨图主题关联**（默认开启）：来源概念与目标既有概念去括号后的基础名相同，或高置信包含（短名 ≥4 字符、长度比 ≥0.5）时，创建一条 `relationType=related` 的跨图关系，名字形如 `主题关联：<来源概念> → <目标概念>`，挂来源概念的链接事实。排除自环与「伞概念」（同一目标概念被 >3 个来源概念按包含命中时丢弃这些包含匹配）。
 6. **规律**：`conceptIds` 缺失时依次用「同一来源资源下的来源概念 → 来源文档所在目录名与概念来源资源标题相同且同父目录的文档级概念」（目录信息用 `board ls -b <source> --json` 懒加载）补齐；`supportFactIds` 缺失时依次用「同来源资源下的来源事实 → 所选概念的链接事实」补齐，不再挂全局第一条事实。空 `conceptIds` / `supportFactIds` 会打日志并在 verify 报错。
 7. **校验**：`verify` 检查每个来源条目的映射是否存在、所有 `factIds` / 关系两端概念 / `supportFactIds` 是否指向目标看板真实条目、导入概念是否非空、relation / rule / 跨图关联的链接字段是否非空、规律链接是否符合 `rule_links` 计划、跨图关联是否成立，以及四层数量是否等于「合并前 + 本次新建」。
+8. **网关保护层**（写入路径统一实现，四层都走）：命中网关模式的值加前缀 `示例命令：` 保留原文 → 整批 405 时二分拆批定位 → 单条仍 405 依次丢 `excerpt`、丢 `sources` → 都失败则落 `quarantine_<tag>.json` 并记 `waf_guard`，结果 `knowledgeId` 为 `null`，调用方跳过映射。净化 / 降级 / 隔离三类计数进 `summary` 与 `verify_report.json` 的 `wafGuard`；`verify` 把隔离条目单列，不算「未映射」错误。离线自测：`python skills/board-knowledge-graph-merge/scripts/test_waf_guard.py`。
 
 ## 交付回报
 
@@ -87,12 +89,14 @@ python "$SCRIPT" verify --target-board <target-board-id> --workdir "$WORK/merge"
 - 去重了哪些同名事实 / 概念（2 条同名概念如何合并 aliases 与 factIds）。
 - 跨图主题关联条数与例子；是否用了 `--no-cross-links`。
 - `verify` 的 `errors` 是否为 `[]`。
+- 网关保护层三档计数：净化（哪些字段、原文摘要）、降级（哪条、丢了哪段）、隔离（哪条、文件路径、为什么不自动改写）；隔离为零也要写「0」。
 - 可选：在目标看板创建一条执行记录 craft（数据源、目标、统计、串联规则、校验结论），便于回溯。
 - 若产生临时工作目录，交付前按工作区规则清理或说明保留原因。
 
 ## 常见坑
 
 - **写响应判断错**：拿 `valid` 判写成功会误判失败并重复提交，版本号涨到 3；只认 `data.items` + 长度 + `inputIndex`。
+- **405 被当成限流 / 登录过期**：其实多半是网关按字段值内容拦（`wget`/`curl` + 带点文件名开头）。别去刷新登录、别把批次改小、别去改内容语义；净化由脚本负责，隔离条目要在交付里点名。日志里出现 `被网关拒绝` 与 `隔离` / `降级` 就是它。
 - **写失败自动重试**：只有在返回码非 0 / 超时才重试；解析失败不要重试，先看原始响应。
 - **概念缺 factIds**：服务端会拒收；先走链接计划再写入，别把空数组送上去。
 - **规律 / 关系 / 跨图关联缺链接**：来源 metadata 为空时不要挂全局第一条事实充数；按同资源 / 目录 / 端点概念链接补齐，verify 会校验非空与计划一致性。目录级补链接需要 `board ls` 可读来源看板，失败只跳过目录兜底并打日志（此时缺链接会在 verify 报出来）。

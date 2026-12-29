@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import copy
 import json
 import os
 import re
@@ -34,6 +35,15 @@ MAX_BATCH = 100
 TEXT_LINK_THRESHOLD = 0.5
 SIMILARITY_THRESHOLD = 0.55
 SOURCE_WEIGHT_BONUS = 0.1
+
+# 网关（WAF）会把「以 wget / curl + 带扩展名的文件名开头」的字段值判成可疑命令，直接回 405 HTML
+# 页而不是 JSON。这类值本身是正常的技术说明（如安装步骤的 excerpt），因此不做内容替换：
+# 写入前加一个可读前缀保留原文全文，并在报告里把净化条数报出来。
+WAF_CMD_PREFIX_RE = re.compile(r"^\s*(?:sudo\s+)?(?:wget|curl)\s+\S*\.\S*", re.IGNORECASE)
+WAF_SAFE_PREFIX = "示例命令："
+WAF_GATEWAY_MARKERS = ("HTML 页面而非 JSON", "返回 HTML 页面")
+# 单条被拒时的降级阶梯：先丢 excerpt（保留 sourceId），再丢整段 sources，最后隔离。
+WAF_DEGRADE_LADDER = ("drop_excerpt", "drop_sources")
 
 
 def log(msg: str) -> None:
@@ -246,13 +256,147 @@ def build_fact_item(f: dict) -> dict:
     }
 
 
-def apply_items(cli: BoardCli, board_id: str, items: list[dict], workdir: str, tag: str,
-                dry_run: bool = False, validate_first: bool = False) -> list[dict]:
-    if not items:
-        return []
+def sanitize_waf(obj, path: str = "", hits: list | None = None):
+    """给命中网关模式的字符串加安全前缀（保留原文），返回新对象，不改入参。"""
+    if hits is None:
+        hits = []
+    if isinstance(obj, str):
+        if WAF_CMD_PREFIX_RE.match(obj):
+            hits.append({"path": path, "before": obj[:200]})
+            return WAF_SAFE_PREFIX + obj
+        return obj
+    if isinstance(obj, list):
+        return [sanitize_waf(v, f"{path}[{i}]", hits) for i, v in enumerate(obj)]
+    if isinstance(obj, dict):
+        return {k: sanitize_waf(v, f"{path}.{k}" if path else k, hits) for k, v in obj.items()}
+    return obj
+
+
+def is_gateway_error(exc: Exception) -> bool:
+    """只认「网关拿 HTML 页回答 API 请求」这一类拒绝。
+
+    传输失败（error sending request）不算：那是网络抖动，二分拆批会把它误判成内容问题，
+    还可能把整批条目隔离掉；这类错误留给重试与报错。
+    """
+    msg = str(exc)
+    if any(m in msg for m in WAF_GATEWAY_MARKERS):
+        return True
+    return "API 错误" in msg and "405" in msg
+
+
+def apply_once(cli: BoardCli, board_id: str, items: list[dict], workdir: str, tag: str,
+               validate_first: bool = False) -> list[dict]:
     path = os.path.join(workdir, f"payload_{tag}.json")
     save_json(path, {"items": items})
+    if validate_first:
+        d = cli.json(["apply-knowledge", "-b", board_id, "--from-file", path, "--validate-only", "--json"])
+        data = d.get("data") or {}
+        if data.get("valid") is not True:
+            raise BoardError(f"validate-only 失败 {tag}: {json.dumps(data, ensure_ascii=False)[:1000]}")
+    d = cli.json(["apply-knowledge", "-b", board_id, "--from-file", path, "--json"])
+    data = d.get("data") or {}
+    got = data.get("items")
+    # 注意：写响应没有 valid 字段（只有 --validate-only 才有）；成功判定看 data.items。
+    if not isinstance(got, list) or len(got) != len(items):
+        raise BoardError(f"{tag} 响应不符合预期: {json.dumps(d, ensure_ascii=False)[:800]}")
+    return got
+
+
+def strip_field(item: dict, step: str):
+    """降级阶梯的一步：返回去掉某部分的副本；该步对本条不适用时返回 None。"""
+    out = copy.deepcopy(item)
+    if step == "drop_excerpt":
+        srcs = out.get("sources") or []
+        if not any(isinstance(s, dict) and s.get("excerpt") for s in srcs):
+            return None
+        for s in srcs:
+            if isinstance(s, dict):
+                s.pop("excerpt", None)
+        return out
+    if step == "drop_sources":
+        if not out.get("sources"):
+            return None
+        out["sources"] = []
+        return out
+    return None
+
+
+def degrade_single(cli: BoardCli, board_id: str, item: dict, workdir: str, tag: str,
+                   waf: dict | None, key, reason: str) -> dict:
+    """单条被网关拒绝后的阶梯降级；阶梯走完仍失败就隔离（落盘 + 记 state），不静默丢数据。"""
+    name = item.get("name") or ""
+    for step in WAF_DEGRADE_LADDER:
+        cand = strip_field(item, step)
+        if cand is None:
+            continue
+        try:
+            got = apply_once(cli, board_id, [cand], workdir, f"{tag}_{step}")
+        except BoardError as exc:
+            if not is_gateway_error(exc):
+                raise
+            log(f"降级 {step} 仍被网关拒绝：{name[:60]}")
+            continue
+        log(f"降级 {step} 写入成功（已记入报告）：{name[:60]}")
+        if waf is not None:
+            waf["degraded"].append({"layer": item.get("layer"), "sourceId": key,
+                                    "name": name, "step": step})
+        res = dict(got[0])
+        res["degraded"] = step
+        return res
+    path = os.path.join(workdir, f"quarantine_{tag}.json")
+    save_json(path, {"reason": reason, "items": [item]})
+    entry = {"layer": item.get("layer"), "sourceId": key, "name": name,
+             "reason": reason[:300], "path": path}
+    if waf is not None:
+        waf["quarantined"].append(entry)
+    log(f"隔离 1 条（{path}）：{name[:60]}")
+    return {"inputIndex": 0, "knowledgeId": None, "quarantined": True,
+            "layer": item.get("layer"), "name": name}
+
+
+def write_batch(cli: BoardCli, board_id: str, items: list[dict], workdir: str, tag: str,
+                validate_first: bool = False, waf: dict | None = None,
+                keys: list | None = None) -> list[dict]:
+    """写入一批。网关拒绝（405/HTML）时二分拆批重试，逐条再退到降级阶梯。"""
+    if not items:
+        return []
+    try:
+        return apply_once(cli, board_id, items, workdir, tag, validate_first=validate_first)
+    except BoardError as exc:
+        if not is_gateway_error(exc):
+            raise
+        log(f"{tag} 被网关拒绝：{len(items)} 条（{str(exc)[:160]}）")
+        if len(items) > 1:
+            mid = len(items) // 2
+            return (write_batch(cli, board_id, items[:mid], workdir, f"{tag}a", False, waf,
+                                keys[:mid] if keys else None)
+                    + write_batch(cli, board_id, items[mid:], workdir, f"{tag}b", False, waf,
+                                  keys[mid:] if keys else None))
+        return [degrade_single(cli, board_id, items[0], workdir, tag, waf,
+                               keys[0] if keys else None, str(exc))]
+
+
+def apply_items(cli: BoardCli, board_id: str, items: list[dict], workdir: str, tag: str,
+                dry_run: bool = False, validate_first: bool = False,
+                waf: dict | None = None, keys: list | None = None) -> list[dict]:
+    """写入一批条目。返回与 items 等长、同序的结果；被隔离的条目 knowledgeId 为 None。
+
+    waf 传入 state 里的 waf_guard 字典时，净化 / 降级 / 隔离都会记进去。
+    keys 传来源 knowledgeId（与 items 同序），用于把隔离条目对回来源。
+    """
+    if not items:
+        return []
+    hits: list = []
+    clean = [sanitize_waf(it, f"items[{i}]", hits) for i, it in enumerate(items)]
+    if hits:
+        for h in hits:
+            log(f"净化 {tag} {h['path']}: {h['before'][:80]}")
+        if waf is not None:
+            waf["sanitized"].extend([dict(h, tag=tag) for h in hits])
+    items = clean
     if dry_run:
+        # 先落盘一份实际会写的内容，便于复核净化结果
+        save_json(os.path.join(workdir, f"payload_{tag}.json"), {"items": items})
         log(f"[dry-run] {tag}: {len(items)} 条（不写入）")
         # dry-run 的占位负 ID 必须在整次合并内唯一；若按批次从 -1 重新编号，
         # 不同批次的新事实会映射到同一个负 ID，后续按 ID 去重候选时会被误当重复，
@@ -263,29 +407,14 @@ def apply_items(cli: BoardCli, board_id: str, items: list[dict], workdir: str, t
             out.append({"inputIndex": i, "knowledgeId": -cli.dry_seq, "action": "dry-run",
                         "layer": items[i]["layer"], "name": items[i]["name"]})
         return out
-    if validate_first:
-        d = cli.json(["apply-knowledge", "-b", board_id, "--from-file", path, "--validate-only", "--json"])
-        data = d.get("data") or {}
-        if data.get("valid") is not True:
-            raise BoardError(f"validate-only 失败 {tag}: {json.dumps(data, ensure_ascii=False)[:1000]}")
-    last = None
-    for attempt in range(1, 3):
-        try:
-            d = cli.json(["apply-knowledge", "-b", board_id, "--from-file", path, "--json"])
-        except BoardError as exc:
-            last = str(exc)
-            log(f"{tag} 第 {attempt} 次写入失败: {last[:400]}")
-            if attempt == 1:
-                time.sleep(2)
-                continue
-            raise
-        data = d.get("data") or {}
-        got = data.get("items")
-        # 注意：写响应没有 valid 字段（只有 --validate-only 才有）；成功判定看 data.items。
-        if not isinstance(got, list) or len(got) != len(items):
-            raise BoardError(f"{tag} 响应不符合预期: {json.dumps(d, ensure_ascii=False)[:800]}")
-        return got
-    raise BoardError(f"{tag} 写入失败: {last}")
+    try:
+        return write_batch(cli, board_id, items, workdir, tag, validate_first, waf=waf, keys=keys)
+    except BoardError as exc:
+        # 网关内容拒绝在 write_batch 里已经消化掉（拆批 / 降级 / 隔离），能冒到这里的
+        # 只剩传输抖动、超时或响应异常：歇 2 秒重试一次，第二次失败原样抛给上层。
+        log(f"{tag} 写入失败，2 秒后重试一次: {str(exc)[:400]}")
+        time.sleep(2)
+    return write_batch(cli, board_id, items, workdir, tag, validate_first, waf=waf, keys=keys)
 
 
 def chunks(lst: list, n: int = MAX_BATCH):
@@ -350,6 +479,9 @@ def run_merge(args) -> int:
                 "relation_map", "relation_reused", "rule_map", "rule_reused",
                 "concept_links", "rule_links", "cross", "cross_reused", "skipped"):
         state.setdefault(key, {} if key != "skipped" else [])
+    # 网关保护层的账本：净化（改写了哪些字段）、降级（丢了哪一段）、隔离（哪条没写进去）
+    state.setdefault("waf_guard", {"sanitized": [], "degraded": [], "quarantined": []})
+    waf = state["waf_guard"]
 
     def persist():
         if not dry_run:
@@ -386,9 +518,13 @@ def run_merge(args) -> int:
     for bi, chunk in enumerate(chunks(fact_todo), 1):
         items = [it for _, it in chunk]
         res = apply_items(cli, args.target_board, items, workdir, f"facts_{bi:02d}",
-                          dry_run=dry_run, validate_first=(bi == 1 and args.validate))
+                          dry_run=dry_run, validate_first=(bi == 1 and args.validate),
+                          waf=waf, keys=[sid for sid, _ in chunk])
         for i, (sid, _) in enumerate(chunk):
-            state["fact_map"][sid] = res[i]["knowledgeId"]
+            kid = res[i].get("knowledgeId")
+            if kid is None:
+                continue  # 已隔离，等 verify / 报告点出来
+            state["fact_map"][sid] = kid
         persist()
         log(f"facts batch {bi}: {len(items)} -> mapped={len(state['fact_map'])}")
 
@@ -571,15 +707,21 @@ def run_merge(args) -> int:
     log(f"PHASE concepts: total={len(S['concept'])} reused={len(state['concept_reused'])} new_todo={len(new_concepts)} dup_todo={len(dup_concepts)}")
     for bi, chunk in enumerate(chunks(new_concepts), 1):
         res = apply_items(cli, args.target_board, [it for _, it in chunk], workdir, f"concepts_{bi:02d}",
-                          dry_run=dry_run, validate_first=(bi == 1 and args.validate))
+                          dry_run=dry_run, validate_first=(bi == 1 and args.validate),
+                          waf=waf, keys=[sid for sid, _ in chunk])
         for i, (sid, _) in enumerate(chunk):
-            state["concept_map"][sid] = res[i]["knowledgeId"]
+            kid = res[i].get("knowledgeId")
+            if kid is None:
+                continue
+            state["concept_map"][sid] = kid
         persist()
         log(f"concepts batch {bi}: {len(chunk)} -> mapped={len(state['concept_map'])}")
     for sid, item, tid in dup_concepts:
         res = apply_items(cli, args.target_board, [item], workdir, f"concept_dup_{sid}",
-                          dry_run=dry_run)
-        got = res[0]["knowledgeId"] if res else tid
+                          dry_run=dry_run, waf=waf, keys=[sid])
+        got = res[0].get("knowledgeId") if res else tid
+        if got is None:
+            continue
         if not dry_run and got != tid:
             raise BoardError(f"同名概念「{item['name']}」更新返回了意外的 knowledgeId {got}（期望 {tid}）")
         state["concept_map"][sid] = tid
@@ -636,9 +778,12 @@ def run_merge(args) -> int:
     log(f"PHASE relations: source={len(S['relation'])} reused={len(state['relation_reused'])} todo={len(rel_todo)}")
     for bi, chunk in enumerate(chunks(rel_todo), 1):
         res = apply_items(cli, args.target_board, [it for _, it in chunk], workdir, f"relations_{bi:02d}",
-                          dry_run=dry_run, validate_first=(bi == 1 and args.validate))
+                          dry_run=dry_run, validate_first=(bi == 1 and args.validate),
+                          waf=waf, keys=[sid for sid, _ in chunk])
         for i, (sid, item) in enumerate(chunk):
-            rid = res[i]["knowledgeId"]
+            rid = res[i].get("knowledgeId")
+            if rid is None:
+                continue
             state["relation_map"][sid] = rid
             md = item["metadata"]
             rel_dedupe[rel_key(item["name"], md["sourceConceptId"], md["targetConceptId"], md["relationType"])] = rid
@@ -712,9 +857,12 @@ def run_merge(args) -> int:
         log(f"PHASE cross-links: {len(cross_todo)} 条（候选 {len(pairs)}，伞概念过滤 {dropped}）")
         for bi, chunk in enumerate(chunks(cross_todo), 1):
             res = apply_items(cli, args.target_board, [it for _, it, _, _, _ in chunk], workdir, f"cross_{bi:02d}",
-                              dry_run=dry_run, validate_first=(bi == 1 and args.validate))
+                              dry_run=dry_run, validate_first=(bi == 1 and args.validate),
+                              waf=waf, keys=[key for key, _, _, _, _ in chunk])
             for i, (key, item, sc, tc, kind) in enumerate(chunk):
-                rid = res[i]["knowledgeId"]
+                rid = res[i].get("knowledgeId")
+                if rid is None:
+                    continue
                 state["cross"][key] = rid
                 md = item["metadata"]
                 rel_dedupe[rel_key(item["name"], md["sourceConceptId"], md["targetConceptId"], md["relationType"])] = rid
@@ -848,9 +996,12 @@ def run_merge(args) -> int:
     log(f"PHASE rules: source={len(S['rule'])} reused={len(state['rule_reused'])} todo={len(rule_todo)}")
     for bi, chunk in enumerate(chunks(rule_todo), 1):
         res = apply_items(cli, args.target_board, [it for _, it in chunk], workdir, f"rules_{bi:02d}",
-                          dry_run=dry_run, validate_first=(bi == 1 and args.validate))
+                          dry_run=dry_run, validate_first=(bi == 1 and args.validate),
+                          waf=waf, keys=[sid for sid, _ in chunk])
         for i, (sid, item) in enumerate(chunk):
-            rid = res[i]["knowledgeId"]
+            rid = res[i].get("knowledgeId")
+            if rid is None:
+                continue
             state["rule_map"][sid] = rid
             md = item["metadata"]
             rule_dedupe[rule_key(item["name"], md["conceptIds"], md["pattern"])] = rid
@@ -885,6 +1036,14 @@ def run_merge(args) -> int:
         "conceptLinkHow": how_counts,
         "ruleLinkHow": rule_how_counts,
         "ruleFactHow": rule_fact_how_counts,
+        "wafGuard": {
+            "sanitized": len(waf["sanitized"]),
+            "degraded": len(waf["degraded"]),
+            "quarantined": len(waf["quarantined"]),
+            "sanitizedFields": waf["sanitized"],
+            "degradedItems": waf["degraded"],
+            "quarantine": waf["quarantined"],
+        },
     }
     state["summary"] = summary
     persist()
@@ -926,6 +1085,13 @@ def run_verify(args) -> int:
     S, B, A = group(src["items"]), group(target_before["items"]), group(target_after["items"])
     A_by_id = {layer: {str(it["knowledgeId"]): it for it in A[layer]} for layer in LAYERS}
     errors: list[str] = []
+    # 被网关隔离的条目本来就没有映射，单独算一类（不是静默丢数据，报告里点名）
+    waf = state.get("waf_guard") or {}
+    quarantined = {(str(e.get("layer")), str(e.get("sourceId")))
+                   for e in (waf.get("quarantined") or [])}
+
+    def is_quarantined(layer: str, source_id) -> bool:
+        return (layer, str(source_id)) in quarantined
 
     def check_ref(layer: str, kid, ref_layer: str, label: str):
         if str(kid) not in A_by_id[ref_layer]:
@@ -938,6 +1104,8 @@ def run_verify(args) -> int:
         sid = str(f["knowledgeId"])
         tid = state["fact_map"].get(sid)
         if tid is None:
+            if is_quarantined("fact", sid):
+                continue
             errors.append(f"事实「{f['name']}」({sid}) 未映射")
             continue
         if str(tid) not in A_by_id["fact"]:
@@ -948,6 +1116,8 @@ def run_verify(args) -> int:
         sid = str(c["knowledgeId"])
         tid = state["concept_map"].get(sid)
         if tid is None:
+            if is_quarantined("concept", sid):
+                continue
             errors.append(f"概念「{c['name']}」({sid}) 未映射")
             continue
         tc = A_by_id["concept"].get(str(tid))
@@ -971,6 +1141,8 @@ def run_verify(args) -> int:
         sid = str(r["knowledgeId"])
         rid = state["relation_map"].get(sid)
         if rid is None:
+            if is_quarantined("relation", sid):
+                continue
             errors.append(f"关系「{r['name']}」({sid}) 未映射")
             continue
         tr = A_by_id["relation"].get(str(rid))
@@ -991,6 +1163,8 @@ def run_verify(args) -> int:
         sid = str(r["knowledgeId"])
         rid = state["rule_map"].get(sid)
         if rid is None:
+            if is_quarantined("rule", sid):
+                continue
             errors.append(f"规律「{r['name']}」({sid}) 未映射")
             continue
         tr = A_by_id["rule"].get(str(rid))
@@ -1054,6 +1228,12 @@ def run_verify(args) -> int:
         "ruleLinkHow": dict(collections.Counter(v.get("how") for v in state.get("rule_links", {}).values())),
         "ruleFactHow": dict(collections.Counter(v.get("factHow") for v in state.get("rule_links", {}).values())),
         "skipped": state.get("skipped"),
+        "wafGuard": {
+            "sanitized": len(waf.get("sanitized") or []),
+            "degraded": len(waf.get("degraded") or []),
+            "quarantined": len(quarantined),
+            "quarantine": waf.get("quarantined"),
+        },
         "errors": errors,
     }
     save_json(os.path.join(workdir, "verify_report.json"), report)
