@@ -36,6 +36,7 @@ def run_verify(args) -> int:
     S, B, A = group(src["items"]), group(target_before["items"]), group(target_after["items"])
     A_by_id = {layer: {str(it["knowledgeId"]): it for it in A[layer]} for layer in LAYERS}
     errors: list[str] = []
+    warnings: list[str] = []
     # 被网关隔离的条目本来就没有映射，单独算一类（不是静默丢数据，报告里点名）
     waf = state.get("waf_guard") or {}
     quarantined = {(str(e.get("layer")), str(e.get("sourceId")))
@@ -124,8 +125,11 @@ def run_verify(args) -> int:
             continue
         md = tr.get("metadata") or {}
         cids = md.get("conceptIds") or []
-        if not cids:
+        planned_cids = (state.get("rule_links", {}).get(sid) or {}).get("conceptIds") or []
+        if not cids and planned_cids:
             errors.append(f"规律「{r['name']}」({rid}) 缺少 conceptIds")
+        elif not cids:
+            warnings.append(f"规律「{r['name']}」({rid}) 源图无概念链接，按要求保留空 conceptIds")
         for cid in cids:
             check_ref("rule", cid, "concept", f"「{r['name']}」({rid})")
         fids = md.get("supportFactIds") or []
@@ -186,6 +190,7 @@ def run_verify(args) -> int:
             "quarantine": waf.get("quarantined"),
         },
         "errors": errors,
+        "warnings": warnings,
     }
     save_json(os.path.join(workdir, "verify_report.json"), report)
     print(json.dumps(report, ensure_ascii=False, indent=2))
