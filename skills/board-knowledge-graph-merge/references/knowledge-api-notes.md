@@ -113,7 +113,7 @@ summary / apply_report.json
 - 每条来源 fact / concept / relation / rule 都能在 state 映射到目标 ID 且目标条目存在（被网关隔离的条目除外，单列在 `wafGuard.quarantine`）。
 - 目标 concept：`factIds` 非空、所有 ID 存在于目标 fact 层、包含 state 里的链接计划。
 - 目标 relation：`sourceConceptId` / `targetConceptId` 存在于目标 concept 层，`factIds` 非空且存在于目标 fact 层。
-- 目标 rule：`conceptIds` / `supportFactIds` 非空、所有 ID 存在于对应层；新建/更新规则须包含 state `rule_links` 里的计划（复用的同名规律只验非空与引用）。
+- 目标 rule：`supportFactIds` 非空、所有 ID 存在于对应层；`conceptIds` 用目标 ID 且须覆盖 state `rule_links` 计划，但源图本身无概念链接（计划 `conceptIds` 为空）时保留空数组，verify 只记 warning；新建/更新规则须包含 state `rule_links` 里的计划（复用的同名规律只验非空与引用）。
 - 跨图关联：对应 relation 存在，两端概念与 factIds 非空且都存在于目标看板。
 - 数量：`目标 before + 本次新建` 与重新导出的 `target_after` 四层数量逐层相等（新建数 = map 总数 - reused 数；relation 另加 cross 新建数）。
 

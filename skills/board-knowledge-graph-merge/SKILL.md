@@ -23,7 +23,7 @@ description: 把 Board（看板）的 AI 知识图谱从一个看板合并 / 迁
 | fact | 可核验命题，`metadata` 含 `epistemicStatus` / `subject` / `predicate` / `object` / `scope` / `rationale` 等 | 必须有 `name` |
 | concept | 概念/实体，`metadata`: `aliases` / `category` / `factIds` | `factIds` 必须非空，且每条都指向**目标看板**存在的 fact |
 | relation | 概念关系，`metadata`: `sourceConceptId` / `targetConceptId` / `relationType` / `factIds` | 两端必须是目标概念 ID，`factIds` 非空且指向目标 fact |
-| rule | 跨概念规律，`metadata`: `conceptIds` / `pattern` / `patternType` / `supportFactIds` | `conceptIds` / `supportFactIds` 必须非空且用目标 ID |
+| rule | 跨概念规律，`metadata`: `conceptIds` / `pattern` / `patternType` / `supportFactIds` | `supportFactIds` 必须非空且用目标 ID；`conceptIds` 用目标 ID，源图本身没有概念链接时保留空数组（verify 记 warning，不算错） |
 
 - 知识 ID 只在各自看板内有效：来源的每一条 ID（含概念 `factIds`、关系两端、规律 `conceptIds`、`supportFactIds`）都要映射，不能直接照抄。
 - 写入走 `board apply-knowledge --from-file payload.json`，单批最多 100 条；`{"items":[...]}` 中每项 `operation: "upsert"`。
@@ -77,7 +77,7 @@ python "$SCRIPT" verify --target-board <target-board-id> --workdir "$WORK/merge"
 3. **概念写入**：同名概念不新建，与目标已有概念合并（aliases 取并集、factIds 取并集再补链接），其余新建。
 4. **关系**：两端概念映射到目标 ID；来源关系缺 `factIds` 时按「两端概念链接事实的交集 → 同来源资源的事实 → 两端概念链接事实的并集」补齐（不再用全局第一条事实乱挂），并最多保留 20 条；端点概念映射失败的关系跳过并记入 `skipped`（verify 会报出来）。
 5. **跨图主题关联**（默认开启）：来源概念与目标既有概念去括号后的基础名相同，或高置信包含（短名 ≥4 字符、长度比 ≥0.5）时，创建一条 `relationType=related` 的跨图关系，名字形如 `主题关联：<来源概念> → <目标概念>`，挂来源概念的链接事实。排除自环与「伞概念」（同一目标概念被 >3 个来源概念按包含命中时丢弃这些包含匹配）。
-6. **规律**：`conceptIds` 缺失时依次用「同一来源资源下的来源概念 → 来源文档所在目录名与概念来源资源标题相同且同父目录的文档级概念」（目录信息用 `board ls -b <source> --json` 懒加载）补齐；`supportFactIds` 缺失时依次用「同来源资源下的来源事实 → 所选概念的链接事实」补齐，不再挂全局第一条事实。空 `conceptIds` / `supportFactIds` 会打日志并在 verify 报错。
+6. **规律**：`conceptIds` 缺失时依次用「同一来源资源下的来源概念 → 来源文档所在目录名与概念来源资源标题相同且同父目录的文档级概念」（目录信息用 `board ls -b <source> --json` 懒加载）补齐；`supportFactIds` 缺失时依次用「同来源资源下的来源事实 → 所选概念的链接事实」补齐，不再挂全局第一条事实。`supportFactIds` 为空会在 verify 报错；`conceptIds` 只有「有计划链接却没写进去」才报错，源图本身无概念链接时保留空数组，verify 记 warning。
 7. **校验**：`verify` 检查每个来源条目的映射是否存在、所有 `factIds` / 关系两端概念 / `supportFactIds` 是否指向目标看板真实条目、导入概念是否非空、relation / rule / 跨图关联的链接字段是否非空、规律链接是否符合 `rule_links` 计划、跨图关联是否成立，以及四层数量是否等于「合并前 + 本次新建」。
 8. **网关保护层**（写入路径统一实现，四层都走）：命中网关模式的值加前缀 `示例命令：` 保留原文 → 整批 405 时二分拆批定位 → 单条仍 405 依次丢 `excerpt`、丢 `sources` → 都失败则落 `quarantine_<tag>.json` 并记 `waf_guard`，结果 `knowledgeId` 为 `null`，调用方跳过映射。净化 / 降级 / 隔离三类计数进 `summary` 与 `verify_report.json` 的 `wafGuard`；`verify` 把隔离条目单列，不算「未映射」错误。离线自测：`python skills/board-knowledge-graph-merge/scripts/test_waf_guard.py`。
 
@@ -99,7 +99,7 @@ python "$SCRIPT" verify --target-board <target-board-id> --workdir "$WORK/merge"
 - **405 被当成限流 / 登录过期**：其实多半是网关按字段值内容拦（`wget`/`curl` + 带点文件名开头）。别去刷新登录、别把批次改小、别去改内容语义；净化由脚本负责，隔离条目要在交付里点名。日志里出现 `被网关拒绝` 与 `隔离` / `降级` 就是它。
 - **写失败自动重试**：只有在返回码非 0 / 超时才重试；解析失败不要重试，先看原始响应。
 - **概念缺 factIds**：服务端会拒收；先走链接计划再写入，别把空数组送上去。
-- **规律 / 关系 / 跨图关联缺链接**：来源 metadata 为空时不要挂全局第一条事实充数；按同资源 / 目录 / 端点概念链接补齐，verify 会校验非空与计划一致性。目录级补链接需要 `board ls` 可读来源看板，失败只跳过目录兜底并打日志（此时缺链接会在 verify 报出来）。
+- **规律 / 关系 / 跨图关联缺链接**：来源 metadata 为空时不要挂全局第一条事实充数；按同资源 / 目录 / 端点概念链接补齐，verify 会校验非空与计划一致性（规律 `conceptIds` 例外：源图本身无概念链接时保留空数组，记 warning）。目录级补链接需要 `board ls` 可读来源看板，失败只跳过目录兜底并打日志（此时缺链接会在 verify 报出来）。
 - **来源资源引用**：concept / relation / rule 的 `sources` 统一置空；fact 的 sources 裁剪为 `sourceType/sourceId/excerpt` 后保留。
 - **续跑**：同一 workdir 重跑会从 `state.json` 跳过已完成条目；不要手工改 state 里的 ID 映射。workdir 绑定看板：`state.json` 的 `source_board` / `target_board` 或 `target_before.json` 的 `boardId` 与本次参数不一致时会直接报错退出，必须换一个干净 workdir（别拿测试或别的看板的 workdir 复用）。
 - **dry-run 合成 ID**：预览时新建条目使用负 ID 占位，只用于统计，不会写入；真实 ID 以 apply 响应为准。
