@@ -40,6 +40,17 @@ def main() -> int:
     p_network.add_argument("-b", "--board", required=True)
     p_network.add_argument("--json", action="store_true")
 
+    # 全局参数写在子命令后面也能识别（argparse 默认只认写在子命令前）；
+    # 用 SUPPRESS 做默认值，避免子命令没传时覆盖全局解析到的值。
+    for p in (p_add, p_remove):
+        p.add_argument("--dry-run", action="store_true", default=argparse.SUPPRESS,
+                       help="只预览，不写入（也可写在子命令前）")
+        p.add_argument("--board-cmd", default=argparse.SUPPRESS,
+                       help="board CLI 可执行文件名或完整路径（也可写在子命令前）")
+    for p in (p_list, p_network):
+        p.add_argument("--board-cmd", default=argparse.SUPPRESS,
+                       help="board CLI 可执行文件名或完整路径（也可写在子命令前）")
+
     args = parser.parse_args()
     cli = BoardCli(args.board_cmd, dry_run=args.dry_run)
     try:

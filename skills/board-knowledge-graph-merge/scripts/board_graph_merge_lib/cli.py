@@ -41,6 +41,12 @@ def main() -> int:
     p_ver.add_argument("--workdir", default="board-merge-work")
     p_ver.add_argument("--source", default=None, help="默认读 workdir/source.json")
 
+    # --board-cmd 写在子命令后面也能识别（argparse 默认只认写在子命令前）；
+    # 用 SUPPRESS 做默认值，避免子命令没传时覆盖全局解析到的值。
+    for p in (p_exp, p_merge, p_ver):
+        p.add_argument("--board-cmd", default=argparse.SUPPRESS,
+                       help="board CLI 可执行文件名或完整路径（也可写在子命令前）")
+
     args = parser.parse_args()
     try:
         if args.cmd == "export":
